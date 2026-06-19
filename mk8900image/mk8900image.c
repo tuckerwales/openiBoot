@@ -1,4 +1,7 @@
 #include "nor_files.h"
+#include "abstractfile.h"
+extern void init_libxpwn(void);
+
 #include <stdio.h>
 #include <string.h>
 #define BUFFERSIZE (1024*1024)
