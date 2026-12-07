@@ -17,7 +17,11 @@ BUILD := build
 PLAT_FLAGS := \
 	-mlittle-endian -mfpu=vfp -mthumb -mthumb-interwork -std=gnu11
 
-CFLAGS := $(PLAT_FLAGS) -nostdlib -Wall -O1 -fcommon \
+# Optimisation level. Override with e.g. "make iPhone3G OPT=-O1" when bisecting
+# an optimisation-sensitive bug on a device.
+OPT ?= -O2
+
+CFLAGS := $(PLAT_FLAGS) -nostdlib -Wall $(OPT) -fcommon \
 	-DOPENIBOOT_VERSION=$(VERSION) \
 	-DOPENIBOOT_VERSION_BUILD=$(GIT_COMMIT) \
 	-DCONFIG_ARM
@@ -463,6 +467,7 @@ help:
 	@echo "  docs      Build Doxygen documentation"
 	@echo ""
 	@echo "Options: CROSS=<prefix>  (default: arm-none-eabi-)"
+	@echo "         OPT=<level>     (default: -O2)"
 
 docs:
 	doxygen Doxyfile

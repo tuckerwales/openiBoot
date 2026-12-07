@@ -34,21 +34,25 @@
 .equ InterruptHandler.useEdgeIC, (InterruptHandler.token + 0x4)
 
 # TaskDescriptor
-.equ TaskDescriptor.identifier1, 0x0
-.equ TaskDescriptor.taskList, (TaskDescriptor.identifier1 + 0x4)
-.equ TaskDescriptor.runqueueList, (TaskDescriptor.taskList + 0x8)
-.equ TaskDescriptor.state, (TaskDescriptor.runqueueList + 0x8)
-.equ TaskDescriptor.criticalSectionNestCount, (TaskDescriptor.state + 0x4)
-.equ TaskDescriptor.savedRegisters, (TaskDescriptor.criticalSectionNestCount + 0x4)
-.equ TaskDescriptor.sleepEvent, (TaskDescriptor.savedRegisters + 0x28)
-.equ TaskDescriptor.linked_list_3, (TaskDescriptor.sleepEvent + 0x20)
-.equ TaskDescriptor.exitState, (TaskDescriptor.linked_list_3 + 0x8)
-.equ TaskDescriptor.taskRoutine, (TaskDescriptor.exitState + 0x4)
-.equ TaskDescriptor.unknown_passed_value, (TaskDescriptor.taskRoutine + 0x4)
-.equ TaskDescriptor.storage, (TaskDescriptor.unknown_passed_value + 0x4)
-.equ TaskDescriptor.storageSize, (TaskDescriptor.storage + 0x4)
-.equ TaskDescriptor.taskName, (TaskDescriptor.storageSize + 0x4)
-.equ TaskDescriptor.identifier2, (TaskDescriptor.taskName + 0x10)
+# These must match struct TaskDescriptor in includes/openiboot.h. The struct is
+# not packed, and TaskState is a 1-byte enum (arm-none-eabi uses -fshort-enums),
+# so there is padding after "state" and before "sleepEvent" (8-byte aligned
+# because Event contains uint64_t). tasks.c checks every offset at compile time.
+.equ TaskDescriptor.identifier1,		0x00
+.equ TaskDescriptor.taskList,			0x04
+.equ TaskDescriptor.runqueueList,		0x0c
+.equ TaskDescriptor.state,			0x14
+.equ TaskDescriptor.criticalSectionNestCount,	0x18
+.equ TaskDescriptor.savedRegisters,		0x1c
+.equ TaskDescriptor.sleepEvent,			0x48
+.equ TaskDescriptor.linked_list_3,		0x68
+.equ TaskDescriptor.exitState,			0x70
+.equ TaskDescriptor.taskRoutine,		0x74
+.equ TaskDescriptor.unknown_passed_value,	0x78
+.equ TaskDescriptor.storage,			0x7c
+.equ TaskDescriptor.storageSize,		0x80
+.equ TaskDescriptor.taskName,			0x84
+.equ TaskDescriptor.identifier2,		0x94
 .equ TaskDescriptorIdentifier1, 0x7461736b
 .equ TaskDescriptorIdentifier2,	0x74736b32
 
