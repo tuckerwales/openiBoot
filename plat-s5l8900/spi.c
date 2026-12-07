@@ -29,7 +29,7 @@ int spi_setup() {
 		SET_REG(SPIRegs[i].control, 0);
 	}
 
-	// No interrupt setup — using polled I/O
+	// No interrupt setup: transfers are polled (see spi_tx/spi_rx/spi_txrx)
 
 	return 0;
 }
@@ -110,19 +110,77 @@ static void spi_rxdata(int port, const volatile void *buff, int from, int to)
 	}
 }
 
+// Transfers are polled: there is no SPI interrupt handler, so every transfer
+// blocks until it finishes. Each wait gives up if the controller makes no
+// progress for this long, so a missing or wedged device returns an error
+// instead of hanging the boot.
+#define SPI_TX_IDLE_TIMEOUT_US	100000
+#define SPI_RX_IDLE_TIMEOUT_US	1000
+
+#define SPI_STATUS_TX_READY	(1 << 1)
+#define SPI_TX_FIFO_LEVEL(status)	GET_BITS((status), 4, 4)
+#define SPI_RX_FIFO_LEVEL(status)	GET_BITS((status), 8, 4)
+
+static void spi_ack_status(int port) {
+	SET_REG(SPIRegs[port].status, GET_REG(SPIRegs[port].status));
+}
+
+static int spi_timed_out(int port, const char* what) {
+	DebugPrintf("spi%d: %s timed out\r\n", port, what);
+	spi_ack_status(port);
+	return -1;
+}
+
+static int spi_nonblocking_unsupported(int port) {
+	bufferPrintf("spi%d: non-blocking transfers are not supported\r\n", port);
+	return -1;
+}
+
+// Wait for everything queued in the TX FIFO to be clocked out.
+static int spi_wait_tx_drained(int port) {
+	uint64_t startTime = timer_get_system_microtime();
+	while(SPI_TX_FIFO_LEVEL(GET_REG(SPIRegs[port].status)) != 0) {
+		if(has_elapsed(startTime, SPI_TX_IDLE_TIMEOUT_US))
+			return -1;
+	}
+	return 0;
+}
+
+// Top up the TX FIFO from buffer. Returns how many bytes were queued.
+static int spi_fill_tx(int port, uint32_t status, const uint8_t* buffer, int current, int len) {
+	int toTX = len - current;
+	int canTX = (MAX_TX_BUFFER - SPI_TX_FIFO_LEVEL(status)) << spi_info[port].wordSize;
+	if(toTX > canTX)
+		toTX = canTX;
+	if(toTX > 0)
+		spi_txdata(port, buffer, current, current + toTX);
+	return toTX > 0 ? toTX : 0;
+}
+
+// Drain the RX FIFO into buffer. Returns how many bytes were read.
+static int spi_drain_rx(int port, uint32_t status, uint8_t* buffer, int current, int len) {
+	int toRX = len - current;
+	int canRX = SPI_RX_FIFO_LEVEL(status) << spi_info[port].wordSize;
+	if(toRX > canRX)
+		toRX = canRX;
+	if(toRX > 0)
+		spi_rxdata(port, buffer, current, current + toRX);
+	return toRX > 0 ? toRX : 0;
+}
+
 int spi_tx(int port, const uint8_t* buffer, int len, int block, int unknown) {
 	if(port > (NUM_SPIPORTS - 1)) {
 		return -1;
 	}
 
+	if(!block) {
+		return spi_nonblocking_unsupported(port);
+	}
+
 	SET_REG(SPIRegs[port].control, GET_REG(SPIRegs[port].control) | (1 << 2));
 	SET_REG(SPIRegs[port].control, GET_REG(SPIRegs[port].control) | (1 << 3));
 
-	int txCurrentLen;
-	if(len > MAX_TX_BUFFER)
-		txCurrentLen = MAX_TX_BUFFER;
-	else
-		txCurrentLen = len;
+	int txCurrentLen = (len > MAX_TX_BUFFER) ? MAX_TX_BUFFER : len;
 
 	if(unknown == 0) {
 		SET_REG(SPIRegs[port].cnt, 0);
@@ -132,34 +190,39 @@ int spi_tx(int port, const uint8_t* buffer, int len, int block, int unknown) {
 
 	SET_REG(SPIRegs[port].control, 1);
 
-	if(block) {
-		// Polled TX: feed remaining data as FIFO drains
-		while(txCurrentLen < len) {
-			uint32_t status = GET_REG(SPIRegs[port].status);
-			if(status & (1 << 1)) {
-				int toTX = len - txCurrentLen;
-				int canTX = (MAX_TX_BUFFER - GET_BITS(status, 4, 4)) << spi_info[port].wordSize;
-				if(toTX > canTX)
-					toTX = canTX;
-				spi_txdata(port, buffer, txCurrentLen, txCurrentLen + toTX);
-				txCurrentLen += toTX;
-				SET_REG(SPIRegs[port].status, status);
+	// Feed the rest of the data as the FIFO drains
+	uint64_t lastProgress = timer_get_system_microtime();
+	while(txCurrentLen < len) {
+		uint32_t status = GET_REG(SPIRegs[port].status);
+		if(status & SPI_STATUS_TX_READY) {
+			int queued = spi_fill_tx(port, status, buffer, txCurrentLen, len);
+			if(queued > 0) {
+				txCurrentLen += queued;
+				lastProgress = timer_get_system_microtime();
 			}
+			SET_REG(SPIRegs[port].status, status);
 		}
-		// Wait for TX FIFO to fully drain
-		while(GET_BITS(GET_REG(SPIRegs[port].status), 4, 4) != 0) {
+
+		if(has_elapsed(lastProgress, SPI_TX_IDLE_TIMEOUT_US)) {
+			return spi_timed_out(port, "tx");
 		}
-		// Clear any pending status
-		SET_REG(SPIRegs[port].status, GET_REG(SPIRegs[port].status));
-		return len;
-	} else {
-		return 0;
 	}
+
+	if(spi_wait_tx_drained(port) != 0) {
+		return spi_timed_out(port, "tx drain");
+	}
+
+	spi_ack_status(port);
+	return len;
 }
 
 int spi_rx(int port, uint8_t* buffer, int len, int block, int noTransmitJunk) {
 	if(port > (NUM_SPIPORTS - 1)) {
 		return -1;
+	}
+
+	if(!block) {
+		return spi_nonblocking_unsupported(port);
 	}
 
 	SET_REG(SPIRegs[port].control, GET_REG(SPIRegs[port].control) | (1 << 2));
@@ -172,39 +235,31 @@ int spi_rx(int port, uint8_t* buffer, int len, int block, int noTransmitJunk) {
 	SET_REG(SPIRegs[port].cnt, (len + ((1<<spi_info[port].wordSize)-1)) >> spi_info[port].wordSize);
 	SET_REG(SPIRegs[port].control, 1);
 
-	if(block) {
-		int rxCurrentLen = 0;
-		uint64_t startTime = timer_get_system_microtime();
-
-		// Polled RX: read data as it arrives in FIFO
-		while(rxCurrentLen < len) {
-			uint32_t status = GET_REG(SPIRegs[port].status);
-			int canRX = GET_BITS(status, 8, 4) << spi_info[port].wordSize;
-			if(canRX > 0) {
-				int toRX = len - rxCurrentLen;
-				if(toRX > canRX)
-					toRX = canRX;
-				spi_rxdata(port, buffer, rxCurrentLen, rxCurrentLen + toRX);
-				rxCurrentLen += toRX;
-				SET_REG(SPIRegs[port].status, status);
-			}
-			if(has_elapsed(startTime, 1000)) {
-				if(noTransmitJunk == 0) {
-					SET_REG(SPIRegs[port].setup, GET_REG(SPIRegs[port].setup) & ~1);
-				}
-				return -1;
-			}
+	// Read data as it arrives in the FIFO
+	int ret = len;
+	int rxCurrentLen = 0;
+	uint64_t lastProgress = timer_get_system_microtime();
+	while(rxCurrentLen < len) {
+		uint32_t status = GET_REG(SPIRegs[port].status);
+		int received = spi_drain_rx(port, status, buffer, rxCurrentLen, len);
+		if(received > 0) {
+			rxCurrentLen += received;
+			lastProgress = timer_get_system_microtime();
+			SET_REG(SPIRegs[port].status, status);
 		}
 
-		if(noTransmitJunk == 0) {
-			SET_REG(SPIRegs[port].setup, GET_REG(SPIRegs[port].setup) & ~1);
+		if(has_elapsed(lastProgress, SPI_RX_IDLE_TIMEOUT_US)) {
+			ret = spi_timed_out(port, "rx");
+			break;
 		}
-		// Clear any pending status
-		SET_REG(SPIRegs[port].status, GET_REG(SPIRegs[port].status));
-		return len;
-	} else {
-		return 0;
 	}
+
+	if(noTransmitJunk == 0) {
+		SET_REG(SPIRegs[port].setup, GET_REG(SPIRegs[port].setup) & ~1);
+	}
+
+	spi_ack_status(port);
+	return ret;
 }
 
 int spi_txrx(int port, const uint8_t* outBuffer, int outLen, uint8_t* inBuffer, int inLen, int block)
@@ -213,66 +268,54 @@ int spi_txrx(int port, const uint8_t* outBuffer, int outLen, uint8_t* inBuffer, 
 		return -1;
 	}
 
+	if(!block) {
+		return spi_nonblocking_unsupported(port);
+	}
+
 	SET_REG(SPIRegs[port].control, GET_REG(SPIRegs[port].control) | (1 << 2));
 	SET_REG(SPIRegs[port].control, GET_REG(SPIRegs[port].control) | (1 << 3));
 
-	int txCurrentLen;
-	if(outLen > MAX_TX_BUFFER)
-		txCurrentLen = MAX_TX_BUFFER;
-	else
-		txCurrentLen = outLen;
+	int txCurrentLen = (outLen > MAX_TX_BUFFER) ? MAX_TX_BUFFER : outLen;
 
 	spi_txdata(port, outBuffer, 0, txCurrentLen);
 
 	SET_REG(SPIRegs[port].cnt, (inLen + ((1<<spi_info[port].wordSize)-1)) >> spi_info[port].wordSize);
 	SET_REG(SPIRegs[port].control, 1);
 
-	if(block) {
-		int txDone = (txCurrentLen >= outLen) ? TRUE : FALSE;
-		int rxCurrentLen = 0;
+	// Feed TX and drain RX until both are complete
+	int rxCurrentLen = 0;
+	uint64_t lastProgress = timer_get_system_microtime();
+	while(txCurrentLen < outLen || rxCurrentLen < inLen) {
+		uint32_t status = GET_REG(SPIRegs[port].status);
+		int progress = 0;
 
-		// Polled TX+RX
-		while(!txDone || rxCurrentLen < inLen) {
-			uint32_t status = GET_REG(SPIRegs[port].status);
-
-			// Handle TX
-			if(!txDone && (status & (1 << 1))) {
-				if(txCurrentLen < outLen) {
-					int toTX = outLen - txCurrentLen;
-					int canTX = (MAX_TX_BUFFER - GET_BITS(status, 4, 4)) << spi_info[port].wordSize;
-					if(toTX > canTX)
-						toTX = canTX;
-					spi_txdata(port, outBuffer, txCurrentLen, txCurrentLen + toTX);
-					txCurrentLen += toTX;
-				}
-				if(txCurrentLen >= outLen)
-					txDone = TRUE;
-			}
-
-			// Handle RX
-			if(rxCurrentLen < inLen) {
-				int canRX = GET_BITS(status, 8, 4) << spi_info[port].wordSize;
-				if(canRX > 0) {
-					int toRX = inLen - rxCurrentLen;
-					if(toRX > canRX)
-						toRX = canRX;
-					spi_rxdata(port, inBuffer, rxCurrentLen, rxCurrentLen + toRX);
-					rxCurrentLen += toRX;
-				}
-			}
-
-			SET_REG(SPIRegs[port].status, status);
+		if(txCurrentLen < outLen && (status & SPI_STATUS_TX_READY)) {
+			int queued = spi_fill_tx(port, status, outBuffer, txCurrentLen, outLen);
+			txCurrentLen += queued;
+			progress += queued;
 		}
 
-		// Wait for TX FIFO to drain
-		while(GET_BITS(GET_REG(SPIRegs[port].status), 4, 4) != 0) {
+		if(rxCurrentLen < inLen) {
+			int received = spi_drain_rx(port, status, inBuffer, rxCurrentLen, inLen);
+			rxCurrentLen += received;
+			progress += received;
 		}
-		// Clear any pending status
-		SET_REG(SPIRegs[port].status, GET_REG(SPIRegs[port].status));
-		return inLen;
-	} else {
-		return 0;
+
+		SET_REG(SPIRegs[port].status, status);
+
+		if(progress > 0) {
+			lastProgress = timer_get_system_microtime();
+		} else if(has_elapsed(lastProgress, SPI_TX_IDLE_TIMEOUT_US)) {
+			return spi_timed_out(port, "txrx");
+		}
 	}
+
+	if(spi_wait_tx_drained(port) != 0) {
+		return spi_timed_out(port, "txrx drain");
+	}
+
+	spi_ack_status(port);
+	return inLen;
 }
 
 void spi_set_baud(int port, int baud, SPIWordSize wordSize, int isMaster, int isActiveLow, int lastClockEdgeMissing) {

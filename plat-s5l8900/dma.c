@@ -51,7 +51,22 @@ int dma_setup() {
 	clock_gate_switch(DMAC0_CLOCKGATE, ON);
 	clock_gate_switch(DMAC1_CLOCKGATE, ON);
 
+	// Requests made with a handler (e.g. audio playback) are completed from
+	// the IRQ, since nobody waits on them. dma_finish() also polls, so
+	// blocking users work whichever of the two notices completion first.
+	interrupt_install(DMAC0_INTERRUPT, dmaIRQHandler, 1);
+	interrupt_install(DMAC1_INTERRUPT, dmaIRQHandler, 2);
+
+	interrupt_enable(DMAC0_INTERRUPT);
+	interrupt_enable(DMAC1_INTERRUPT);
+
 	return 0;
+}
+
+static void getTCRegs(int controller, uint32_t* intTCStatusReg, uint32_t* intTCClearReg) {
+	uint32_t base = (controller == 1) ? DMAC0 : DMAC1;
+	*intTCStatusReg = base + DMACIntTCStatus;
+	*intTCClearReg = base + DMACIntTCClear;
 }
 
 static void dmaIRQHandler(uint32_t controller) {
@@ -59,13 +74,7 @@ static void dmaIRQHandler(uint32_t controller) {
 	uint32_t intTCClearReg;
 	uint32_t intTCStatus;
 
-	if(controller == 1) {
-		intTCStatusReg = DMAC0 + DMACIntTCStatus;
-		intTCClearReg = DMAC0 + DMACIntTCClear;
-	} else {
-		intTCStatusReg = DMAC1 + DMACIntTCStatus;
-		intTCClearReg = DMAC1 + DMACIntTCClear;
-	}
+	getTCRegs(controller, &intTCStatusReg, &intTCClearReg);
 
 	intTCStatus = GET_REG(intTCStatusReg);
 
@@ -291,28 +300,33 @@ int dma_finish(int controller, int channel, int timeout) {
 	uint32_t intTCStatusReg;
 	uint32_t intTCClearReg;
 
-	if(controller == 1) {
-		intTCStatusReg = DMAC0 + DMACIntTCStatus;
-		intTCClearReg = DMAC0 + DMACIntTCClear;
-	} else {
-		intTCStatusReg = DMAC1 + DMACIntTCStatus;
-		intTCClearReg = DMAC1 + DMACIntTCClear;
-	}
+	if(controller < 1 || controller > DMA_NUMCONTROLLERS || channel < 0 || channel >= DMA_NUMCHANNELS)
+		return -1;
 
+	volatile DMARequest* request = &requests[controller - 1][channel];
+	getTCRegs(controller, &intTCStatusReg, &intTCClearReg);
+
+	// Completion is seen either by dmaIRQHandler (which sets request->done)
+	// or directly in the terminal count status, if we get there first.
 	uint64_t startTime = timer_get_system_microtime();
-	while(!(GET_REG(intTCStatusReg) & (1 << channel))) {
+	while(!request->done && !(GET_REG(intTCStatusReg) & (1 << channel))) {
 		if(has_elapsed(startTime, timeout * 1000)) {
 			return -1;
 		}
 	}
 
-	// Clear the TC status and dispatch
-	SET_REG(intTCClearReg, 1 << channel);
-	dispatchRequest(&requests[controller - 1][channel], controller, channel);
-
 	EnterCriticalSection();
-	requests[controller - 1][channel].started = FALSE;
-	requests[controller - 1][channel].done = FALSE;
+
+	// The IRQ can't run inside the critical section, so this can't race with it.
+	// A handler called from here may itself call dma_finish() (audio does);
+	// that nested call sees done == TRUE and just releases the channel.
+	if(!request->done) {
+		SET_REG(intTCClearReg, 1 << channel);
+		dispatchRequest(request, controller, channel);
+	}
+
+	request->started = FALSE;
+	request->done = FALSE;
 	if(controller == 1)
 		Controller0FreeChannels[channel] = 0;
 	else if(controller == 2)

@@ -28,6 +28,40 @@
 #include "clock.h"
 #include "util.h"
 #include "timer.h"
+#include "interrupt.h"
+
+// The assembly in arch-arm/ reaches into these structures using the offsets
+// in openiboot.S.h. If either side changes, the build must fail rather than
+// silently corrupt task state at runtime.
+#define CHECK_ASM_OFFSET(type, field, off) \
+	_Static_assert(__builtin_offsetof(type, field) == (off), \
+		"openiboot.S.h offset for " #type "." #field " is out of date")
+
+CHECK_ASM_OFFSET(TaskDescriptor, identifier1, 0x00);
+CHECK_ASM_OFFSET(TaskDescriptor, taskList, 0x04);
+CHECK_ASM_OFFSET(TaskDescriptor, runqueueList, 0x0c);
+CHECK_ASM_OFFSET(TaskDescriptor, state, 0x14);
+CHECK_ASM_OFFSET(TaskDescriptor, criticalSectionNestCount, 0x18);
+CHECK_ASM_OFFSET(TaskDescriptor, savedRegisters, 0x1c);
+CHECK_ASM_OFFSET(TaskDescriptor, sleepEvent, 0x48);
+CHECK_ASM_OFFSET(TaskDescriptor, linked_list_3, 0x68);
+CHECK_ASM_OFFSET(TaskDescriptor, exitState, 0x70);
+CHECK_ASM_OFFSET(TaskDescriptor, taskRoutine, 0x74);
+CHECK_ASM_OFFSET(TaskDescriptor, unknown_passed_value, 0x78);
+CHECK_ASM_OFFSET(TaskDescriptor, storage, 0x7c);
+CHECK_ASM_OFFSET(TaskDescriptor, storageSize, 0x80);
+CHECK_ASM_OFFSET(TaskDescriptor, taskName, 0x84);
+CHECK_ASM_OFFSET(TaskDescriptor, identifier2, 0x94);
+
+CHECK_ASM_OFFSET(TaskRegisterState, r4, 0x00);
+CHECK_ASM_OFFSET(TaskRegisterState, r11, 0x1c);
+CHECK_ASM_OFFSET(TaskRegisterState, sp, 0x20);
+CHECK_ASM_OFFSET(TaskRegisterState, lr, 0x24);
+_Static_assert(sizeof(TaskRegisterState) == 0x28, "TaskRegisterState size changed");
+
+CHECK_ASM_OFFSET(InterruptHandler, handler, 0x0);
+CHECK_ASM_OFFSET(InterruptHandler, token, 0x4);
+CHECK_ASM_OFFSET(InterruptHandler, useEdgeIC, 0x8);
 
 static TaskDescriptor bootstrapTask;
 static TaskDescriptor irqTask;
